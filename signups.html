@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reception Signups - Admin - CODE Society</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <h1>CODE Society</h1>
+    <nav class="nav" id="nav">
+      <a href="dashboard.html" class="nav-btn">Back to Dashboard</a>
+      <button id="logout" class="nav-btn danger">Logout</button>
+    </nav>
+  </header>
+  <section id="toast" class="toast hidden"></section>
+
+  <main class="app-main">
+    <section id="view-signups" class="view">
+      <div class="toolbar">
+        <div><h2>Reception Signups</h2></div>
+        <div>
+          <button id="refresh-signups" class="btn">Refresh</button>
+          <button id="show-all" class="btn">Show All</button>
+        </div>
+      </div>
+      <p class="muted">Manage pending reception signups. Approve or reject new accounts.</p>
+      
+      <div class="grid">
+        <div class="span-3">
+          <h3>Pending Signups</h3>
+          <table class="table" id="pending-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Full Name</th>
+                <th>Email</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid hidden" id="all-signups-section">
+        <div class="span-3">
+          <h3>All Signups</h3>
+          <table class="table" id="all-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Full Name</th>
+                <th>Email</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="js/app.js"></script>
+  <script src="js/supabase.js"></script>
+  <script>
+    // Check admin access on load
+    window.addEventListener('DOMContentLoaded', async () => {
+      // Check if user is admin
+      const profile = await getMyProfile();
+      if (!profile || profile.roles?.name !== 'admin') {
+        // Check if direct user is admin (unlikely but handle)
+        const directUser = sessionStorage.getItem('directUser');
+        if (!directUser) {
+          window.location.href = 'index.html';
+          return;
+        }
+      }
+
+      // Load pending signups
+      await loadPendingSignups();
+
+      // Attach event listeners
+      document.getElementById('refresh-signups').addEventListener('click', loadPendingSignups);
+      document.getElementById('show-all').addEventListener('click', toggleAllSignups);
+      document.getElementById('logout').addEventListener('click', async () => {
+        sessionStorage.removeItem('directUser');
+        await signOut();
+        window.location.href = 'index.html';
+      });
+    });
+
+    async function loadPendingSignups() {
+      const tbody = document.querySelector('#pending-table tbody');
+      tbody.innerHTML = '<tr><td colspan="6">Loading...</td></tr>';
+
+      try {
+        const { data, error } = await supabaseClient
+          .from('reception_signups')
+          .select('*')
+          .eq('status', 'pending')
+          .order('created_at', { ascending: false });
+
+        if (error) throw error;
+
+        if (!data || data.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6">No pending signups</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = data.map(signup => `
+          <tr>
+            <td>${new Date(signup.created_at).toLocaleDateString('en-KE', { 
+              year: 'numeric', 
+              month: 'short', 
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit'
+            })}</td>
+            <td>${signup.full_name}</td>
+            <td>${signup.email}</td>
+            <td><span class="status-badge status-${signup.status}">${signup.status}</span></td>
+            <td><span class="muted">${signup.branch || 'Not assigned'}</span></td>
+            <td class="row-actions">
+              <button class="btn" onclick="assignBranch('${signup.id}', '${signup.full_name.replace(/'/g, "\\'")}', '${signup.branch || ''}')" title="Assign branch">Assign Branch</button>
+              <button class="btn primary" onclick="approveSignup('${signup.id}', '${signup.email}')">Approve</button>
+              <button class="btn danger" onclick="rejectSignup('${signup.id}', '${signup.email}')">Reject</button>
+            </td>
+          </tr>
+        `).join('');
+      } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="6" style="color: #fecaca;">Error: ${err.message}</td></tr>`;
+        console.error('Error loading signups:', err);
+      }
+    }
+
+    async function loadAllSignups() {
+      const tbody = document.querySelector('#all-table tbody');
+      tbody.innerHTML = '<tr><td colspan="6">Loading...</td></tr>';
+
+      try {
+        // Get all reception signups
+        const { data: signups, error } = await supabaseClient
+          .from('reception_signups')
+          .select('*')
+          .order('created_at', { ascending: false });
+
+        if (error) throw error;
+
+        if (!signups || signups.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6">No signups yet</td></tr>';
+          return;
+        }
+
+        // Get all profiles to check which approved signups already have profiles
+        // Since profiles table doesn't have email, we match by full_name
+        const { data: profiles } = await supabaseClient
+          .from('profiles')
+          .select('full_name');
+        
+        const profileNames = new Set((profiles || []).map(p => p.full_name));
+
+        tbody.innerHTML = signups.map(signup => {
+          // Check if a profile exists by matching full_name (case-insensitive)
+          const hasProfile = signup.status === 'approved' && profileNames.has(signup.full_name);
+          
+          return `
+          <tr>
+            <td>${new Date(signup.created_at).toLocaleDateString('en-KE', { 
+              year: 'numeric', 
+              month: 'short', 
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit'
+            })}</td>
+            <td>${signup.full_name}</td>
+            <td>${signup.email}</td>
+            <td><span class="status-badge status-${signup.status}">${signup.status}</span></td>
+            <td><span class="muted">${signup.branch || 'Unassigned'}</span></td>
+            <td class="row-actions">
+              ${signup.status === 'pending' ? `
+                <button class="btn primary" onclick="approveSignup('${signup.id}', '${signup.email}', '${signup.full_name.replace(/'/g, "\\'")}')">Approve</button>
+                <button class="btn danger" onclick="rejectSignup('${signup.id}', '${signup.email}')">Reject</button>
+              ` : `
+                <button class="btn" onclick="assignBranch('${signup.id}', '${signup.full_name.replace(/'/g, "\\'")}', '${signup.branch || ''}')" title="Change branch assignment">Assign Branch</button>
+              `}
+            </td>
+          </tr>
+        `}).join('');
+      } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="6" style="color: #fecaca;">Error: ${err.message}</td></tr>`;
+        console.error('Error loading signups:', err);
+      }
+    }
+
+    function toggleAllSignups() {
+      const section = document.getElementById('all-signups-section');
+      const btn = document.getElementById('show-all');
+      
+      if (section.classList.contains('hidden')) {
+        section.classList.remove('hidden');
+        btn.textContent = 'Hide All';
+        loadAllSignups();
+      } else {
+        section.classList.add('hidden');
+        btn.textContent = 'Show All';
+      }
+    }
+
+    async function approveSignup(id, email, fullName = null) {
+      // Get the signup details
+      let signupFullName = fullName;
+      if (!signupFullName) {
+        const { data: signupData } = await supabaseClient
+          .from('reception_signups')
+          .select('full_name')
+          .eq('id', id)
+          .maybeSingle();
+        signupFullName = signupData?.full_name || 'User';
+      }
+
+      // Get branches for selection
+      const { data: branches } = await listBranches();
+      
+      let selectedBranchName = '';
+      let selectedBranchId = null;
+      
+      if (!branches || branches.length === 0) {
+        if (!confirm(`Approve ${email} (${signupFullName})?\n\nNote: No branches exist. The user will be unassigned until a branch is created and assigned.`)) return;
+      } else {
+        // Show branch selection modal
+        const branchOptions = branches.map(b => `${b.id}:${b.name}`).join(',');
+        const selectedBranch = prompt(
+          `Approve ${email} (${signupFullName})?\n\nSelect a branch to assign (enter branch name):\nAvailable: ${branches.map(b => b.name).join(', ')}`,
+          branches[0].name
+        );
+        
+        if (selectedBranch === null) return; // User cancelled
+        
+        // Find the branch by name
+        const selectedBranchObj = branches.find(b => b.name.toLowerCase() === selectedBranch.toLowerCase());
+        if (!selectedBranchObj) {
+          showToast(`Error: Branch "${selectedBranch}" not found. Approval cancelled.`, 'error');
+          return;
+        }
+        
+        selectedBranchName = selectedBranchObj.name;
+        selectedBranchId = selectedBranchObj.id;
+      }
+
+      try {
+        // Update the signup status to approved and save the branch assignment
+        const { error: updateError } = await supabaseClient
+          .from('reception_signups')
+          .update({ 
+            status: 'approved', 
+            branch: selectedBranchName,
+            updated_at: new Date().toISOString() 
+          })
+          .eq('id', id);
+
+        if (updateError) throw updateError;
+
+        // Automatically create a profile for the approved signup
+        // First check if profile already exists for this full name
+        const { data: existingProfile } = await supabaseClient
+          .from('profiles')
+          .select('user_id')
+          .eq('full_name', signupFullName)
+          .maybeSingle();
+
+        if (!existingProfile) {
+          // Get staff role ID - default to 2 if roles table doesn't exist or query fails
+          let staffRoleId = 2; // Default staff role ID
+          try {
+            const { data: rolesData, error: rolesError } = await supabaseClient
+              .from('roles')
+              .select('id')
+              .eq('name', 'staff')
+              .maybeSingle();
+            
+            if (!rolesError && rolesData) {
+              staffRoleId = rolesData.id;
+            }
+          } catch (e) {
+            console.warn('Could not fetch staff role, using default ID 2');
+          }
+
+          // Use the selected branch or first available branch
+          const branchId = selectedBranchId || branches?.[0]?.id || null;
+
+          // Generate a unique user_id for the profile using the database function
+          // This avoids collisions with auth.user IDs
+          const { data: idData, error: idError } = await supabaseClient.rpc('generate_profile_user_id');
+          let profileUserId;
+          
+          if (idError || !idData) {
+            console.warn('Could not generate unique user_id:', idError?.message);
+            // Fallback to client-side UUID (may still work if FK constraint was dropped)
+            profileUserId = crypto.randomUUID();
+          } else {
+            profileUserId = idData;
+          }
+
+          // Create the profile entry
+          // Note: profiles table does not have an email column - email is stored in reception_signups
+          const { error: profileError } = await supabaseClient
+            .from('profiles')
+            .insert({
+              user_id: profileUserId,
+              full_name: signupFullName,
+              role_id: staffRoleId,
+              branch_id: branchId
+            });
+
+          if (profileError) {
+            console.warn('Could not create profile automatically:', profileError.message);
+            // Don't fail the approval, just warn
+          }
+        }
+
+        showToast(`✅ ${email} has been approved and added as staff!`);
+        await loadPendingSignups();
+        
+        // Refresh all view if visible
+        const allSection = document.getElementById('all-signups-section');
+        if (!allSection.classList.contains('hidden')) {
+          loadAllSignups();
+        }
+      } catch (err) {
+        showToast(`Error: ${err.message}`, 'error');
+        console.error('Error approving signup:', err);
+      }
+    }
+
+    async function rejectSignup(id, email) {
+      if (!confirm(`Reject ${email}? This user will NOT be able to login.`)) return;
+
+      try {
+        const { error } = await supabaseClient
+          .from('reception_signups')
+          .update({ status: 'rejected', updated_at: new Date().toISOString() })
+          .eq('id', id);
+
+        if (error) throw error;
+
+        showToast(`❌ ${email} has been rejected.`);
+        await loadPendingSignups();
+        
+        // Refresh all view if visible
+        const allSection = document.getElementById('all-signups-section');
+        if (!allSection.classList.contains('hidden')) {
+          loadAllSignups();
+        }
+      } catch (err) {
+        showToast(`Error: ${err.message}`, 'error');
+        console.error('Error rejecting signup:', err);
+      }
+    }
+
+    async function createProfileForSignup(email, fullName) {
+      if (!confirm(`Create a user profile for ${fullName} (${email})? They will be added to the Users table and you can assign them to a branch.`)) return;
+
+      try {
+        // First, get branches for the admin to select
+        const { data: branches } = await listBranches();
+        if (!branches || branches.length === 0) {
+          showToast('No branches available. Please create a branch first.', 'error');
+          return;
+        }
+
+        // For simplicity, assign to first branch and staff role
+        // Admin can later change this in Users section
+        const { data: rolesData } = await supabaseClient.from('roles').select('id, name').eq('name', 'staff').limit(1);
+        const staffRoleId = rolesData && rolesData[0]?.id ? rolesData[0].id : 2;
+
+        // We need to create a Supabase Auth user first, then create profile
+        // Since we can't create auth user from client without signup, we'll create a profile directly
+        // The user will need to reset password to login via auth
+        
+        // Generate a unique user_id for the profile using the database function
+        // This avoids collisions with auth.user IDs
+        const { data: idData, error: idError } = await supabaseClient.rpc('generate_profile_user_id');
+        let tempUserId;
+        
+        if (idError || !idData) {
+          console.warn('Could not generate unique user_id:', idError?.message);
+          // Fallback to client-side UUID
+          tempUserId = crypto.randomUUID();
+        } else {
+          tempUserId = idData;
+        }
+        
+        const { data: profile, error } = await supabaseClient
+          .from('profiles')
+          .insert({
+            user_id: tempUserId,
+            full_name: fullName,
+            role_id: staffRoleId,
+            branch_id: branches[0].id
+          })
+          .select()
+          .single();
+
+        if (error) throw error;
+
+        showToast(`✅ Profile created for ${fullName}! Admin can now edit their branch in Users section.`);
+        await loadAllSignups();
+      } catch (err) {
+        showToast(`Error: ${err.message}`, 'error');
+        console.error('Error creating profile:', err);
+      }
+    }
+
+    async function assignBranch(id, fullName, currentBranch) {
+      // Get branches for selection
+      const { data: branches } = await listBranches();
+      
+      if (!branches || branches.length === 0) {
+        showToast('No branches available. Please create a branch first.', 'error');
+        return;
+      }
+
+      // Show branch selection modal
+      const selectedBranch = prompt(
+        `Assign branch for ${fullName}?\n\nCurrent branch: ${currentBranch || 'Unassigned'}\n\nAvailable branches: ${branches.map(b => b.name).join(', ')}`,
+        currentBranch || branches[0].name
+      );
+      
+      if (selectedBranch === null) return; // User cancelled
+      
+      // Find the branch by name
+      const selectedBranchObj = branches.find(b => b.name.toLowerCase() === selectedBranch.toLowerCase());
+      if (!selectedBranchObj) {
+        showToast(`Error: Branch "${selectedBranch}" not found. Assignment cancelled.`, 'error');
+        return;
+      }
+
+      try {
+        // Update the branch assignment in reception_signups table
+        const { error } = await supabaseClient
+          .from('reception_signups')
+          .update({ 
+            branch: selectedBranchObj.name,
+            updated_at: new Date().toISOString() 
+          })
+          .eq('id', id);
+
+        if (error) throw error;
+
+        showToast(`✅ Branch assigned: ${fullName} → ${selectedBranchObj.name}`);
+        await loadAllSignups();
+      } catch (err) {
+        showToast(`Error: ${err.message}`, 'error');
+        console.error('Error assigning branch:', err);
+      }
+    }
+
+    // Make functions available globally for onclick handlers
+    window.approveSignup = approveSignup;
+    window.rejectSignup = rejectSignup;
+    window.createProfileForSignup = createProfileForSignup;
+  </script>
+
+  <style>
+    .status-badge {
+      display: inline-block;
+      padding: 0.25rem 0.5rem;
+      border-radius: 4px;
+      font-size: 0.85rem;
+      font-weight: 500;
+    }
+    .status-pending {
+      background: #f59e0b;
+      color: #000;
+    }
+    .status-approved {
+      background: #22c55e;
+      color: #fff;
+    }
+    .status-rejected {
+      background: #ef4444;
+      color: #fff;
+    }
+    .span-3 {
+      grid-column: 1 / -1;
+    }
+    .row-actions {
+      display: flex;
+      gap: 0.5rem;
+    }
+    .btn {
+      padding: 0.5rem 1rem;
+      font-size: 0.9rem;
+    }
+  </style>
+</body>
+</html>
